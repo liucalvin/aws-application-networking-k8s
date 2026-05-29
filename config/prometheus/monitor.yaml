@@ -1,0 +1,17 @@
+
+# Prometheus Monitor Service (Metrics)
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  labels:
+    control-plane: gateway-api-controller
+  name: gateway-api-controller-metrics-monitor
+  namespace: aws-application-networking-system
+spec:
+  endpoints:
+    - path: /metrics
+      port: http
+      scheme: http
+  selector:
+    matchLabels:
+      control-plane: gateway-api-controller
