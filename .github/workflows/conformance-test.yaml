@@ -1,0 +1,205 @@
+name: Run Gateway API conformance tests
+
+# ================================================================
+# Purpose: Run the Gateway API conformance suite against the controller built
+#          from the latest commit and against the latest published release,
+#          on a dedicated EKS cluster. See test/conformance/README.md.
+#
+# Triggers:
+#   - workflow_dispatch (the environment only allows main)
+#
+# Targets (run one after another on the same cluster):
+#   - commit:  image built from the triggering commit, chart from the checkout
+#   - release: latest vX.Y.Z git tag, using its published chart and image.
+#              Skipped with a warning while the artifacts are not published yet.
+#
+# Permissions:
+#   - workflow: permissions: {} (start from zero)
+#   - job: id-token:write (AWS OIDC), contents:read
+#
+# Required secrets (environment "conformance-test"):
+#   - AWS_DEFAULT_REGION
+#   - CLUSTER_NAME
+#   - INTEGRATION_TEST_IAM_ROLE
+#   - ECR_PUBLISH_IAM_ROLE
+#   - PRIVATE_IMAGE_REPOSITORY
+#
+# The cluster must be dedicated to this workflow: its VPC must be associated
+# with the VPC Lattice service network "conformance-test", and the service
+# account aws-application-networking-system/gateway-api-controller must
+# already exist with permissions for the controller.
+# ================================================================
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: conformance-test
+  cancel-in-progress: false
+
+env:
+  PUBLIC_REGISTRY: public.ecr.aws/aws-application-networking-k8s
+
+jobs:
+  resolve:
+    if: github.repository == 'aws/aws-application-networking-k8s'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: {}
+    outputs:
+      targets: ${{ steps.targets.outputs.targets }}
+    steps:
+      - name: Resolve targets
+        id: targets
+        run: |
+          set -euo pipefail
+          targets='[{"target":"commit","version":"'"${GITHUB_SHA}"'"}]'
+          tag="$(git ls-remote --tags --refs "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            | sed 's#.*refs/tags/##' | { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } | sort -V | tail -1)"
+          if [[ -z "$tag" ]]; then
+            echo "::warning::No release tag found, skipping the release target"
+          elif helm pull "oci://${PUBLIC_REGISTRY}/aws-gateway-controller-chart" --version "$tag" --destination "$RUNNER_TEMP" \
+            && docker buildx imagetools inspect "${PUBLIC_REGISTRY}/aws-gateway-controller:${tag}" > /dev/null; then
+            targets="$(jq -c --arg v "$tag" '. + [{"target":"release","version":$v}]' <<<"$targets")"
+          else
+            echo "::warning::Chart or image for ${tag} is not published yet, skipping the release target"
+          fi
+          echo "targets=${targets}" >> "$GITHUB_OUTPUT"
+
+  conformance:
+    needs: resolve
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    environment: conformance-test
+    permissions:
+      id-token: write
+      contents: read
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include: ${{ fromJSON(needs.resolve.outputs.targets) }}
+    name: conformance (${{ matrix.target }})
+    env:
+      TARGET: ${{ matrix.target }}
+      CONTROLLER_VERSION: ${{ matrix.version }}
+      AWS_DEFAULT_REGION: ${{ secrets.AWS_DEFAULT_REGION }}
+      REGION: ${{ secrets.AWS_DEFAULT_REGION }}
+      CLUSTER_NAME: ${{ secrets.CLUSTER_NAME }}
+      ECR_PUBLISH_ROLE_ARN: ${{ secrets.ECR_PUBLISH_IAM_ROLE }}
+      IMAGE_REPOSITORY: ${{ secrets.PRIVATE_IMAGE_REPOSITORY }}
+      RELEASE_VERSION: ${{ matrix.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Setup AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.INTEGRATION_TEST_IAM_ROLE }}
+          role-duration-seconds: 14400
+          aws-region: ${{ secrets.AWS_DEFAULT_REGION }}
+
+      - name: Setup cluster credentials
+        run: aws eks update-kubeconfig --name "$CLUSTER_NAME" --region "$REGION"
+
+      - name: Set up Docker Buildx
+        if: matrix.target == 'commit'
+        uses: docker/setup-buildx-action@v4
+        with:
+          version: latest
+
+      - name: Enable actions cache
+        if: matrix.target == 'commit'
+        uses: actions/github-script@v9
+        with:
+          script: |
+            core.exportVariable('ACTIONS_CACHE_URL', process.env['ACTIONS_CACHE_URL'])
+            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env['ACTIONS_RUNTIME_TOKEN'])
+            core.exportVariable('ACTIONS_RESULTS_URL', process.env['ACTIONS_RESULTS_URL'])
+            core.exportVariable('ACTIONS_CACHE_SERVICE_V2', process.env['ACTIONS_CACHE_SERVICE_V2'])
+
+      - name: Build and push image
+        if: matrix.target == 'commit'
+        run: SKIP_BUILD_CHART=true scripts/release-controller.sh
+
+      - name: Select chart
+        run: |
+          set -euo pipefail
+          if [[ "$TARGET" == "commit" ]]; then
+            chart_dir="$PWD/helm"
+            helm_args="--skip-crds --set=image.repository=${IMAGE_REPOSITORY} --set=image.tag=${CONTROLLER_VERSION}"
+          else
+            helm pull "oci://${PUBLIC_REGISTRY}/aws-gateway-controller-chart" \
+              --version "$CONTROLLER_VERSION" --untar --untardir "$RUNNER_TEMP/chart"
+            chart_dir="$(dirname "$(find "$RUNNER_TEMP/chart" -name Chart.yaml | head -1)")"
+            helm_args="--skip-crds --set=image.tag=${CONTROLLER_VERSION}"
+          fi
+          {
+            echo "CHART_DIR=${chart_dir}"
+            echo "HELM_ARGS=${helm_args}"
+            echo "GATEWAY_API_VERSION=$(awk '$1=="sigs.k8s.io/gateway-api"{print $2}' go.mod)"
+          } >> "$GITHUB_ENV"
+
+      # CRDs are owned by kubectl on the shared cluster; Helm 4 server-side apply would conflict.
+      - name: Install controller CRDs
+        run: kubectl apply --server-side --force-conflicts -f "$CHART_DIR/crds"
+
+      - name: Reset leftovers from earlier runs
+        run: make conformance-clean
+
+      - name: Run conformance tests
+        run: |
+          set +e
+          (
+            until kubectl get pods -n aws-application-networking-system -l app.kubernetes.io/instance=gateway-api-controller -o name 2>/dev/null | grep -q .; do sleep 2; done
+            since=()
+            while true; do
+              kubectl logs -f -n aws-application-networking-system -l app.kubernetes.io/instance=gateway-api-controller --prefix --tail=-1 ${since[@]+"${since[@]}"} >> "$RUNNER_TEMP/controller.log" 2>&1
+              since=(--since=10s)
+              sleep 3
+            done
+          ) &
+          logger=$!
+          make conformance-test INSTALL_CONTROLLER=true \
+            CONFORMANCE_HELM_CHART="$CHART_DIR" CONFORMANCE_HELM_ARGS="$HELM_ARGS"
+          rc=$?
+          kill "$logger"
+          exit "$rc"
+
+      - name: Summarize report
+        if: always()
+        run: |
+          {
+            echo "### Conformance (${TARGET}: ${CONTROLLER_VERSION}, Gateway API ${GATEWAY_API_VERSION})"
+            if [[ -f conformance-report.yaml ]]; then
+              yq '.profiles[] | "- " + .name + ": " + .core.result' conformance-report.yaml
+              yq '.profiles[].core.failedTests // [] | .[] | "  - failed: " + .' conformance-report.yaml
+            else
+              echo "No conformance report was produced."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload report and controller logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: conformance-${{ matrix.target }}
+          path: |
+            conformance-report.yaml
+            ${{ runner.temp }}/controller.log
+          if-no-files-found: ignore
+
+      - name: Cleanup
+        if: always()
+        run: make conformance-clean
