@@ -43,7 +43,6 @@ env:
 
 jobs:
   preflight:
-    if: github.repository == 'aws/aws-application-networking-k8s'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

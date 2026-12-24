@@ -42,7 +42,7 @@ env:
 
 jobs:
   prepare:
-    if: github.repository == 'aws/aws-application-networking-k8s' && github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/release-fork-test'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
